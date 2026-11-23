@@ -7,7 +7,7 @@ const comment = "**Reproducible on 2.83.2.**\n\nUsing test data for a failed wor
 const input = () => ({
   items: [
     { type: "add_labels", item_number: 12, labels: [
-      { name: "bug", rationale: "The command returned success for a failed run.", confidence: "HIGH", suggest: true },
+      { name: "bug", rationale: "The command returned success for a failed run.", confidence: "HIGH", suggest: false },
     ] },
     { type: "publish_triage", outcome: "reproduced", comment,
       duplicate_analysis: "Searched open and closed issues. The closest report concerned a different command.",
@@ -20,10 +20,19 @@ const identity = text => text;
 const decision = data => data.items.find(item => item.type === "publish_triage");
 const duplicateInput = () => {
   const data = input();
-  data.items[0].labels = [{ name: "duplicate", rationale: "Both reports describe the same log flag behavior.", confidence: "HIGH", suggest: true }];
+  data.items[0].labels = [{ name: "duplicate", rationale: "Both reports describe the same log flag behavior.", confidence: "HIGH", suggest: false }];
   Object.assign(decision(data), {
     outcome: "duplicate", comment: "", duplicate_issue: "10",
     duplicate_reason: "both reports describe a successful exit for failed-run logs",
+    reproduction_log: "", investigation_notes: "",
+  });
+  return data;
+};
+const supportInput = () => {
+  const data = input();
+  Object.assign(decision(data), {
+    outcome: "other",
+    comment: "Use `gh issue edit 23 --add-label bug` to apply labels to an existing issue.",
     reproduction_log: "", investigation_notes: "",
   });
   return data;
@@ -64,7 +73,7 @@ test("parseReport", async t => {
       check: report => {
         assert.equal(report.comment, comment);
         assert.equal(Object.keys(report.documents).length, 4);
-        assert.match(report.documents.label_reasoning, /The command returned success for a failed run/);
+        assert.equal(report.documents.label_reasoning, "## `bug`\n\nThe command returned success for a failed run.\n\nConfidence: high.");
         assert.ok(wordCount(report.comment) < 130);
       },
     },
@@ -105,13 +114,27 @@ test("parseReport", async t => {
       },
     },
     {
-      name: "other issue with no label suggestions",
+      name: "other issue with no label updates",
       change: data => {
         data.items.shift();
         Object.assign(decision(data), { outcome: "other", comment: "This would add a new option.", reproduction_log: "", investigation_notes: "" });
       },
       check: report => assert.deepEqual(Object.keys(report.documents), ["duplicate_analysis"]),
     },
+    ...[
+      "Use `gh issue edit 23 --add-label bug` to apply labels to an existing issue.",
+      "Apply labels with `gh issue edit 23 --add-label bug`.",
+      "Applying labels requires repository write access.",
+      "For applying labels, use `gh issue edit 23 --add-label bug`.",
+      "If you applied labels to the wrong issue, remove them with `gh issue edit 23 --remove-label bug`.",
+      "I recommend `gh issue edit 23 --add-label bug` for applying labels.",
+      "Labels are applied with `gh issue edit 23 --add-label bug`.",
+    ].map(comment => ({
+      name: `labeling guidance is allowed: ${comment}`,
+      data: supportInput,
+      change: data => decision(data).comment = comment,
+      check: report => assert.equal(report.comment, comment),
+    })),
     {
       name: "no output is explicit",
       change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure\n", "").replace("**Exit status:**", "**Output:** none.\n\n**Exit status:**"),
@@ -135,46 +158,99 @@ test("parseReport", async t => {
     { name: "no second comment", change: data => data.items.push({ type: "add_comment" }), error: /another comment/ },
     { name: "spam cannot publish", change: data => data.items.push({ type: "apply_suspected_spam" }), error: /spam action/ },
     { name: "unknown outcome", change: data => decision(data).outcome = "confirmed", error: /Invalid triage outcome/ },
-    { name: "labels are suggestions", change: data => data.items[0].labels[0].suggest = false, error: /suggestions/ },
+    { name: "label suggestions are rejected", change: data => data.items[0].labels[0].suggest = true, error: /apply directly/ },
+    {
+      name: "normalized direct labels omit suggest",
+      change: data => delete data.items[0].labels[0].suggest,
+      check: report => assert.equal(report.documents.label_reasoning, "## `bug`\n\nThe command returned success for a failed run.\n\nConfidence: high."),
+    },
+    { name: "direct label mode cannot be text", change: data => data.items[0].labels[0].suggest = "false", error: /apply directly/ },
+    { name: "direct label mode cannot be null", change: data => data.items[0].labels[0].suggest = null, error: /apply directly/ },
+    {
+      name: "normalized duplicate labels omit suggest",
+      data: duplicateInput,
+      change: data => delete data.items[0].labels[0].suggest,
+      check: report => assert.match(report.comment, /^I believe this is a duplicate of/),
+    },
+    { name: "direct labels still need confidence", change: data => delete data.items[0].labels[0].confidence, error: /confidence/ },
+    { name: "direct labels still need a reason", change: data => data.items[0].labels[0].rationale = "", error: /need a reason/ },
+    {
+      name: "three direct labels include the command family",
+      change: data => data.items[0].labels.push(
+        { name: "priority-3", rationale: "The failure affects a limited workflow.", confidence: "MEDIUM", suggest: false },
+        { name: "gh-run", rationale: "The report concerns gh run view.", confidence: "HIGH", suggest: false },
+      ),
+      check: report => {
+        assert.match(report.documents.label_reasoning, /## `gh-run`/);
+        assert.match(report.documents.label_reasoning, /Confidence: medium\./);
+        assert.doesNotMatch(report.documents.label_reasoning, /Suggestion only/);
+      },
+    },
     { name: "wrong label issue", change: data => data.items[0].item_number = 99, error: /different issue/ },
     { name: "wrong label repository", change: data => data.items[0].repo = "another/repo", error: /different repository/ },
     { name: "label cap", change: data => data.items[0].labels = Array(4).fill(data.items[0].labels[0]), error: /At most three/ },
     { name: "repeated labels", change: data => data.items[0].labels.push({ ...data.items[0].labels[0] }), error: /repeat label/ },
     { name: "keep needs-triage", change: data => data.items[0].labels[0].name = "needs-triage", error: /Invalid label/ },
     { name: "duplicate-only labels", data: duplicateInput, change: data => data.items[0].labels[0].name = "bug", error: /only duplicate/ },
-    { name: "duplicate stops source investigation", data: duplicateInput, change: data => decision(data).investigation_notes = "More research.", error: /Stop investigation/ },
-    { name: "duplicate stops reproduction", data: duplicateInput, change: data => decision(data).reproduction_log = "Ran commands.", error: /Stop investigation/ },
+    { name: "duplicate source investigation records a warning", data: duplicateInput, change: data => decision(data).investigation_notes = "More research.", warning: /Stop investigation/ },
+    { name: "duplicate reproduction records a warning", data: duplicateInput, change: data => decision(data).reproduction_log = "Ran commands.", warning: /Stop investigation/ },
     { name: "duplicate is another issue", data: duplicateInput, change: data => decision(data).duplicate_issue = "12", error: /another issue/ },
-    { name: "duplicate reason is one sentence", data: duplicateInput, change: data => decision(data).duplicate_reason = "This is similar. Also another thing.", error: /one sentence/ },
-    { name: "uncertain match cannot suggest duplicate", change: data => data.items[0].labels[0].name = "duplicate", error: /Only a confirmed duplicate/ },
-    { name: "no backend in reports", change: data => decision(data).reproduction_log += "\nghmock run", error: /not the test backend/ },
+    { name: "duplicate sentence guidance is nonblocking", data: duplicateInput, change: data => decision(data).duplicate_reason = "This is similar. Also another thing.", warning: /one sentence/ },
+    { name: "duplicate still needs a reason", data: duplicateInput, change: data => decision(data).duplicate_reason = "", error: /reason for the duplicate/ },
+    { name: "uncertain match cannot apply duplicate", change: data => data.items[0].labels[0].name = "duplicate", error: /Only a confirmed duplicate/ },
+    { name: "backend wording in reports is nonblocking", change: data => decision(data).reproduction_log += "\nghmock run", warning: /not the test backend/ },
     {
       name: "a backend name in a hidden link destination is not visible prose",
       change: data => decision(data).reproduction_log += "\n[Run evidence](https://github.com/octo/ghmock-trials/actions/runs/123)",
       check: report => assert.match(report.documents.reproduction_log, /\[Run evidence\]\(https:\/\/github.com\/octo\/ghmock-trials\/actions\/runs\/123\)/),
     },
-    { name: "visible backend link labels are still rejected", change: data => decision(data).reproduction_log += "\n[ghmock](https://github.com/octo/hello)", error: /not the test backend/ },
+    { name: "visible backend link labels record a warning", change: data => decision(data).reproduction_log += "\n[ghmock](https://github.com/octo/hello)", warning: /not the test backend/ },
     {
       name: "literal angle brackets in output are not hidden HTML",
       change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure", "error: expected <run-id>"),
       check: report => assert.match(report.comment, /error: expected <run-id>/),
     },
-    { name: "no backend in labels", change: data => data.items[0].labels[0].rationale = "ghmock showed it", error: /not the test backend/ },
-    { name: "no negative search prose", change: data => decision(data).comment += "\nNo duplicate found.", error: /negative duplicate/ },
-    { name: "no label prose", change: data => decision(data).comment += "\nSuggesting labels for this.", error: /label reasoning/ },
-    { name: "wrong result heading", change: data => decision(data).outcome = "not_reproduced", error: /selected reproduction outcome/ },
-    { name: "include reproduction log", change: data => decision(data).reproduction_log = "", error: /reproduction log/ },
-    { name: "command must be gh", change: data => decision(data).comment = comment.replace("$ gh ", "$ curl "), error: /actual gh command/ },
-    { name: "include output", change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure\n", ""), error: /captured output/ },
-    { name: "include exit status", change: data => decision(data).comment = comment.replace("**Exit status:**", "Status:"), error: /exit status separately/ },
-    { name: "no hidden top-level text", change: data => decision(data).comment += "\n<details>More.</details>", error: /HTML/ },
-    { name: "visible budget includes footer", change: data => decision(data).comment += "\n" + "word ".repeat(125), error: /150 words/ },
-    { name: "one small code block", change: data => decision(data).comment += "\n```text\nmore\n```", error: /one five-line/ },
-    { name: "trim output", change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure", "one\ntwo\nthree\nfour\nfive"), error: /five-line/ },
-    { name: "balanced code", change: data => decision(data).comment += "\n```", error: /Close the code fence/ },
-    { name: "no em dashes", change: data => decision(data).comment += "\nOne\u2014two.", error: /ordinary hyphens/ },
+    { name: "backend wording in label reasons is nonblocking", change: data => data.items[0].labels[0].rationale = "ghmock showed it", warning: /not the test backend/ },
+    { name: "negative search prose is nonblocking", change: data => decision(data).comment += "\nNo duplicate found.", warning: /negative duplicate/ },
+    { name: "label prose is nonblocking", change: data => decision(data).comment += "\nSuggesting labels for this.", warning: /label reasoning/ },
+    { name: "applied-label prose is nonblocking", change: data => decision(data).comment += "\nApplied labels for this.", warning: /label reasoning/ },
+    ...[
+      "I applied the labels.",
+      "I will apply labels to this issue.",
+      "I'm applying the labels now.",
+      "We have already applied the labels.",
+      "This triage run will apply labels.",
+      "Applied labels.",
+      "Applying labels now.",
+      "Labels have been applied to this issue.",
+      "Labels were applied.",
+    ].map(comment => ({
+      name: `triage label narration records a warning: ${comment}`,
+      data: supportInput,
+      change: data => decision(data).comment = comment,
+      warning: /label reasoning/,
+    })),
+    { name: "result-heading wording is nonblocking", change: data => decision(data).outcome = "not_reproduced", warning: /selected reproduction outcome/ },
+    { name: "missing reproduction log is nonblocking", change: data => decision(data).reproduction_log = "", warning: /reproduction log/ },
+    { name: "command-display guidance is nonblocking", change: data => decision(data).comment = comment.replace("$ gh ", "$ curl "), warning: /actual gh command/ },
+    { name: "missing captured output is nonblocking", change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure\n", ""), warning: /captured output/ },
+    { name: "exit-status wording is nonblocking", change: data => decision(data).comment = comment.replace("**Exit status:**", "Status:"), warning: /exit status separately/ },
+    { name: "sanitized details formatting is nonblocking", change: data => decision(data).comment += "\n<details>More.</details>", warning: /HTML/ },
+    { name: "visible word budget is nonblocking", change: data => decision(data).comment += "\n" + "word ".repeat(125), warning: /150 words/ },
+    { name: "multiple code blocks are nonblocking", change: data => decision(data).comment += "\n```text\nmore\n```", warning: /one five-line/ },
+    { name: "long command output is nonblocking", change: data => decision(data).comment = comment.replace("test\ttest\tsimulated failure", "one\ntwo\nthree\nfour\nfive"), warning: /five-line/ },
+    { name: "unclosed code fence is nonblocking", change: data => decision(data).comment += "\n```", warning: /Close the code fence/ },
+    { name: "alternative code fences are nonblocking", change: data => decision(data).comment = comment.replaceAll("```", "~~~"), warning: /plain three-backtick/ },
+    { name: "hyphen preference is nonblocking", change: data => decision(data).comment += "\nOne\u2014two.", warning: /ordinary hyphens/ },
+    { name: "missing duplicate search report is nonblocking", change: data => decision(data).duplicate_analysis = "", warning: /duplicate search result/ },
+    { name: "preferred comment length is nonblocking", data: supportInput, change: data => decision(data).comment = "x".repeat(2501), warning: /2500 characters/ },
+    { name: "preferred label reason length is nonblocking", change: data => data.items[0].labels[0].rationale = "x".repeat(601), warning: /600 characters/ },
     { name: "no control characters", change: data => decision(data).comment += "\u001b[0m", error: /control characters/ },
-    { name: "bounded report body", change: data => decision(data).duplicate_analysis = "x".repeat(10001), error: /10000 characters/ },
+    { name: "no bidirectional control characters", change: data => decision(data).comment += "\u202e", error: /control characters/ },
+    { name: "preferred report length is nonblocking", change: data => decision(data).duplicate_analysis = "x".repeat(10001), warning: /10000 characters/ },
+    { name: "unusable comment type still fails", change: data => decision(data).comment = {}, error: /must be text/ },
+    { name: "empty comment still fails", change: data => decision(data).comment = "", error: /Include a short comment/ },
+    { name: "real publication size bound still fails", change: data => decision(data).comment = "x".repeat(60001), error: /publication limit/ },
   ];
   for (const entry of cases) await t.test(entry.name, () => {
     const data = (entry.data ?? input)();
@@ -182,6 +258,10 @@ test("parseReport", async t => {
     if (entry.error) assert.throws(() => parseReport(data, context, entry.sanitize ?? identity), entry.error);
     else {
       const report = parseReport(data, context, entry.sanitize ?? identity);
+      if (entry.warning) {
+        assert.ok(report.warnings.some(warning => entry.warning.test(warning.message)),
+          `Missing warning ${entry.warning}: ${JSON.stringify(report.warnings)}`);
+      }
       entry.check?.(report);
     }
   });
@@ -200,7 +280,7 @@ function fakeAPI(options = {}) {
     if (endpoint === "repos/octo/hello") return { private: options.private ?? true };
     if (endpoint === "repos/hidden/project") return { private: true };
     if (endpoint === "repos/public/project") return { private: false };
-    if (endpoint === "repos/octo/hello/issues/12") return { state: options.closed ? "closed" : "open", locked: false, ...(options.pr ? { pull_request: {} } : {}) };
+    if (endpoint === "repos/octo/hello/issues/12") return { state: options.closed ? "closed" : "open", locked: options.locked ?? false, ...(options.pr ? { pull_request: {} } : {}) };
     if (method === "GET" && endpoint.includes("/artifacts?")) return structuredClone(artifacts);
     if (method === "GET" && /\/artifacts\/\d+$/.test(endpoint)) {
       detailReads++;
@@ -278,6 +358,112 @@ test("publishReport", async t => {
         assert.match(files["comment.md"], /<summary>Supporting reports<\/summary>/);
         assert.doesNotMatch(files["comment.md"].split("<details>")[0], /duplicate|label|priority/i);
         assert.equal(fake.comments[0].body, files["comment.md"]);
+      },
+    },
+    {
+      name: "labeling support guidance publishes unchanged",
+      data: supportInput,
+      check: ({ result, fake, files }) => {
+        assert.deepEqual(result.failures, []);
+        assert.equal(fake.artifacts.length, 2);
+        assert.equal(fake.comments.length, 1);
+        assert.ok(files["comment.md"].startsWith(decision(supportInput()).comment));
+      },
+    },
+    ...[false, true].map(staged => ({
+      name: `formatting warnings do not block ${staged ? "preview" : "publication"} or rewrite commands`,
+      data: supportInput,
+      staged,
+      change: data => decision(data).comment =
+        "Use these commands to create and append templates:\n\n```console\n$ gh repo gitignore view Python > .gitignore\n```\n\n```console\n$ gh repo gitignore view Node >> .gitignore\n```",
+      check: ({ result, fake, files }) => {
+        assert.deepEqual(result.failures, []);
+        assert.ok(result.warnings.some(warning => /one five-line/.test(warning.message)));
+        assert.deepEqual(JSON.parse(files["result.json"]).warnings, result.warnings);
+        assert.match(files["comment.md"], /```console\n\$ gh repo gitignore view Python > \.gitignore\n```/);
+        assert.match(files["comment.md"], /```console\n\$ gh repo gitignore view Node >> \.gitignore\n```/);
+        assert.doesNotMatch(files["comment.md"], /one five-line|warning/i);
+        assert.equal(fake.comments.length, staged ? 0 : 1);
+        if (staged) assert.equal(fake.calls.length, 0);
+      },
+    })),
+    {
+      name: "quality warnings do not bypass private-reference protection",
+      data: supportInput,
+      options: { private: false },
+      change: data => decision(data).comment += "\nOne\u2014two. See https://github.com/hidden/project/issues/1.",
+      error: /non-public repository/,
+    },
+    {
+      name: "rendered report size is checked before any API writes",
+      change: data => decision(data).duplicate_analysis = "x".repeat(59999),
+      error: /publication limit/,
+    },
+    {
+      name: "rendered comment size is checked before any API writes",
+      data: supportInput,
+      change: data => decision(data).comment = "x".repeat(59999),
+      error: /publication limit/,
+    },
+    {
+      name: "complete comment envelope size is checked before artifact writes",
+      change: data => Object.assign(decision(data), { outcome: "other", comment: "x".repeat(59800) }),
+      error: /publication limit/,
+    },
+    {
+      name: "a single fallback body is included in the pre-write size check",
+      data: supportInput,
+      change: data => Object.assign(decision(data), {
+        comment: "x".repeat(32000), reproduction_log: "y".repeat(32000),
+      }),
+      options: { fail: (method, endpoint, data) => method === "POST" && data?.name === "Reproduction log" },
+      error: /publication limit/,
+    },
+    {
+      name: "combined fallback bodies are included in the pre-write size check",
+      change: data => Object.assign(decision(data), {
+        outcome: "other", comment: "x".repeat(24000),
+        duplicate_analysis: "y".repeat(18000), reproduction_log: "z".repeat(18000),
+      }),
+      options: { fail: (method, endpoint, data) => method === "POST" &&
+        ["Duplicate analysis", "Reproduction log"].includes(data?.name) },
+      error: /publication limit/,
+    },
+    ...Array.from({ length: 16 }, (_, mask) => ({
+      name: `valid link and fallback combination ${mask} retains publication and failure evidence`,
+      change: data => Object.assign(decision(data), {
+        outcome: "other", comment: "x".repeat(27000),
+        duplicate_analysis: "Duplicate search evidence.\n" + "d".repeat(8000),
+        reproduction_log: "Captured reproduction evidence.\n" + "r".repeat(8000),
+        investigation_notes: "Source investigation evidence.\n" + "i".repeat(8000),
+      }),
+      options: { fail: (method, endpoint, data) => method === "POST" &&
+        ["Duplicate analysis", "Label reasoning", "Reproduction log", "Investigation notes"]
+          .some((name, index) => data?.name === name && mask & (1 << index)) },
+      check: ({ result, fake, files }) => {
+        const kinds = ["duplicate_analysis", "label_reasoning", "reproduction_log", "investigation_notes"];
+        const failed = kinds.filter((key, index) => mask & (1 << index));
+        assert.deepEqual(result.failures.map(failure => failure.report), failed);
+        assert.equal(fake.artifacts.length, 4 - failed.length);
+        assert.equal(fake.comments.length, 1);
+        assert.equal(files["comment.md"], fake.comments[0].body);
+        assert.ok(files["comment.md"].startsWith("x".repeat(27000) + "\n\n"));
+        assert.ok(files["comment.md"].length <= 60000);
+        assert.deepEqual(JSON.parse(files["result.json"]), result);
+        for (const kind of failed) {
+          assert.ok(files["comment.md"].includes(files[`${kind}.md`].split("\n\n[Generated by")[0]));
+        }
+      },
+    })),
+    {
+      name: "long comments within the complete envelope budget still publish",
+      change: data => Object.assign(decision(data), { outcome: "other", comment: "x".repeat(58000) }),
+      check: ({ result, fake }) => {
+        assert.deepEqual(result.failures, []);
+        assert.equal(fake.artifacts.length, 4);
+        assert.equal(fake.comments.length, 1);
+        assert.ok(fake.comments[0].body.length <= 60000);
+        assert.ok(result.warnings.some(warning => /2500 characters/.test(warning.message)));
       },
     },
     {
@@ -399,18 +585,64 @@ test("publishReport", async t => {
       },
     },
     {
-      name: "a completed readable publication is not changed by a rerun",
+      name: "a completed readable publication accepts only matching input",
       check: async ({ fake }) => {
         const original = structuredClone(fake.artifacts);
         const writes = fake.calls.filter(call => call.method !== "GET").length;
-        const changed = input();
-        decision(changed).investigation_notes = "Different evidence on a rerun.";
-        const result = await publishReport(parseReport(changed, context, identity), context, fake.api, () => {});
+        const result = await publishReport(parseReport(input(), context, identity), context, fake.api, () => {});
         assert.match(result.skipped, /already completed/);
         assert.deepEqual(fake.artifacts, original);
         assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
       },
     },
+    ...[
+      { name: "investigation notes", change: data => decision(data).investigation_notes = "Different evidence on a rerun." },
+      { name: "visible comment", change: data => decision(data).comment += "\nThe command also returned the requested log." },
+      { name: "closing label", change: data => data.items[0].labels[0].name = "invalid" },
+      { name: "label rationale", change: data => data.items[0].labels[0].rationale = "Different reasoning for this label." },
+      { name: "label confidence", change: data => data.items[0].labels[0].confidence = "MEDIUM" },
+    ].flatMap(({ name, change }) => [false, true].map(unreadable => ({
+      name: `completed retry rejects changed ${name}${unreadable ? " with unreadable artifacts" : ""}`,
+      options: unreadable ? { fail: (method, endpoint) => method === "GET" && endpoint.includes("/artifacts?") && httpError(404) } : {},
+      check: async ({ fake }) => {
+        const artifacts = structuredClone(fake.artifacts);
+        const comments = structuredClone(fake.comments);
+        const writes = fake.calls.filter(call => call.method !== "GET").length;
+        const reads = fake.calls.filter(call => call.method === "GET" && call.endpoint.includes("/artifacts")).length;
+        const changed = input();
+        change(changed);
+        await assert.rejects(publishReport(parseReport(changed, context, identity), context, fake.api, () => {}), /retry differs/);
+        assert.deepEqual(fake.artifacts, artifacts);
+        assert.deepEqual(fake.comments, comments);
+        assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
+        assert.equal(fake.calls.filter(call => call.method === "GET" && call.endpoint.includes("/artifacts")).length, reads);
+      },
+    }))),
+    {
+      name: "completed retry accepts equivalent normalized label decisions",
+      check: async ({ fake }) => {
+        const normalized = input();
+        delete normalized.items[0].labels[0].suggest;
+        const writes = fake.calls.filter(call => call.method !== "GET").length;
+        const result = await publishReport(parseReport(normalized, context, identity), context, fake.api, () => {});
+        assert.match(result.skipped, /already completed/);
+        assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
+      },
+    },
+    {
+      name: "a current-run comment without publication state cannot authorize labels",
+      options: { comments: [oldComment({ runId: context.runId })] },
+      error: /no publication state/,
+    },
+    ...["closed", "locked"].map(state => ({
+      name: `a completed publication still rejects an issue that is now ${state}`,
+      check: async ({ fake }) => {
+        fake.options[state] = true;
+        const writes = fake.calls.filter(call => call.method !== "GET").length;
+        await assert.rejects(publishReport(parseReport(input(), context, identity), context, fake.api, () => {}), /closed or locked/);
+        assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
+      },
+    })),
     {
       name: "an older run cannot replace a newer run's evidence",
       check: async ({ fake }) => {
@@ -431,6 +663,23 @@ test("publishReport", async t => {
         assert.doesNotMatch(files["comment.md"], /<details>|Reproduction log|Investigation notes/);
       },
     },
+    ...["invalid", "off-topic"].map(label => ({
+      name: `${label} reports publish while the issue is open`,
+      change: data => {
+        data.items[0].labels[0].name = label;
+        Object.assign(decision(data), {
+          outcome: "other", comment: "This issue does not describe a supported GitHub CLI workflow.",
+          reproduction_log: "", investigation_notes: "",
+        });
+      },
+      check: ({ result, fake, files }) => {
+        assert.deepEqual(result.failures, []);
+        assert.equal(fake.artifacts.length, 2);
+        assert.equal(fake.comments.length, 1);
+        assert.match(files["label_reasoning.md"], new RegExp(`## \`${label}\``));
+        assert.doesNotMatch(files["label_reasoning.md"], /Suggestion only/);
+      },
+    })),
     {
       name: "partial artifact failure falls back without repeating successful writes",
       options: { fail: (method, endpoint, data) => method === "POST" && data?.name === "Reproduction log" },
@@ -476,6 +725,18 @@ test("publishReport", async t => {
         fake.options.fail = undefined;
         const changed = input();
         decision(changed).reproduction_log = "Different reproduction evidence.";
+        const writes = fake.calls.filter(call => call.method !== "GET").length;
+        await assert.rejects(publishReport(parseReport(changed, context, identity), context, fake.api, () => {}), /retry differs/);
+        assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
+      },
+    },
+    {
+      name: "partial retries cannot change label decisions",
+      options: { fail: (method, endpoint, data) => method === "POST" && data?.name === "Reproduction log" },
+      check: async ({ fake }) => {
+        fake.options.fail = undefined;
+        const changed = input();
+        changed.items[0].labels[0].name = "off-topic";
         const writes = fake.calls.filter(call => call.method !== "GET").length;
         await assert.rejects(publishReport(parseReport(changed, context, identity), context, fake.api, () => {}), /retry differs/);
         assert.equal(fake.calls.filter(call => call.method !== "GET").length, writes);
@@ -655,6 +916,10 @@ test("publishReport", async t => {
     {
       name: "closed issues are not changed",
       options: { closed: true }, error: /closed or locked/,
+    },
+    {
+      name: "locked issues are not changed",
+      options: { locked: true }, error: /closed or locked/,
     },
     {
       name: "pull requests are not changed",
